@@ -27,12 +27,18 @@
  *   node scripts/publish-to-devto.cjs --all --apply               # crea borradores
  *   node scripts/publish-to-devto.cjs <file> --apply --publish    # publica directo
  *   node scripts/publish-to-devto.cjs <file> --apply --update     # actualiza existente
+ *   node scripts/publish-to-devto.cjs <file> --apply --go-live    # publica un BORRADOR ya revisado
  *
  * Flags:
  *   --all                 procesa todos los .md de my-articles/
  *   --apply               ejecuta de verdad (default: dry-run)
  *   --publish             crea como publicado (default: borrador)
- *   --update              actualiza artículos que ya existen en dev.to
+ *   --update              actualiza artículos que ya existen en dev.to (REESCRIBE el cuerpo desde el .md:
+ *                         pisa cualquier edición hecha en el editor de dev.to)
+ *   --go-live             publica el borrador existente (PUT published:true, sin tocar el contenido).
+ *                         Falla si no hay borrador. Respeta --apply (sin él es dry-run).
+ *   --min-days <n>        con --go-live: días mínimos desde tu último post publicado (default 4)
+ *   --force               con --go-live: saltea el chequeo de --min-days
  *   --offline             no consulta el sitio (omite chequeo canónico e imágenes)
  *   --skip-canonical-check  no exige 200 en la URL canónica
  *   --wait-canonical <s>  reintenta hasta <s> segundos (útil en CI tras el deploy)
@@ -78,6 +84,7 @@ const DEFAULTS = {
   contentDir: 'src/content/docs/my-articles',
   basePath: '/my-articles',
   delaySec: 15,
+  minDays: 4,
 };
 
 // Tags del blog → tags de dev.to (solo letras/números, sin guiones; null = descartar)
@@ -247,6 +254,24 @@ function rewriteLinks(line, { site, basePath, canonicalUrl }) {
   });
 }
 
+/** dev.to no renderiza <iframe> en markdown: los de YouTube se convierten al liquid tag {% embed %}. */
+const YT_IFRAME_RE = /<iframe\b[^>]*?\bsrc=["']https?:\/\/(?:www\.)?youtube(?:-nocookie)?\.com\/embed\/([\w-]+)[^"']*["'][^>]*>\s*<\/iframe>/gi;
+function convertYoutubeEmbeds(body) {
+  return body.replace(YT_IFRAME_RE, '{% embed https://www.youtube.com/watch?v=$1 %}');
+}
+
+/** Días calendario (hora local) desde el último artículo PUBLICADO; null si no se puede determinar. */
+function daysSinceLastPublished(articles, now = new Date()) {
+  const dates = articles
+    .filter((a) => a.published)
+    .map((a) => new Date(a.published_at || a.published_timestamp))
+    .filter((d) => !Number.isNaN(d.getTime()));
+  if (!dates.length) return null;
+  const last = new Date(Math.max(...dates.map(Number)));
+  const day = (d) => new Date(d.getFullYear(), d.getMonth(), d.getDate());
+  return Math.round((day(now) - day(last)) / 86400000);
+}
+
 /** Construye el payload de dev.to a partir del .md del blog. */
 function buildArticle({ file, src, opts, imageMap }) {
   const { data, body: rawBody } = parseFrontmatter(src);
@@ -261,6 +286,8 @@ function buildArticle({ file, src, opts, imageMap }) {
   if (data.draft === true) throw new Error(`${file}: draft: true — no se cross-postea`);
 
   let body = rawBody.replace(/\r\n/g, '\n');
+  body = convertYoutubeEmbeds(body);
+  if (/<iframe\b/i.test(body)) warnings.push('queda un <iframe> que dev.to no renderiza (solo se convierten los de YouTube)');
 
   // Hero → cover image de dev.to
   let mainImage;
@@ -380,6 +407,7 @@ function parseArgs(argv) {
       case '--delay': o.delaySec = Number(next()); break;
       case '--limit': o.limit = Number(next()); break;
       case '--wait-canonical': o.waitCanonical = Number(next()); break;
+      case '--min-days': o.minDays = Number(next()); break;
       case '--tags': o.tagsOverride = next().split(',').map((s) => s.trim()).filter(Boolean); break;
       case '--help': case '-h': o.flags.add('help'); break;
       default:
@@ -403,6 +431,8 @@ async function main() {
   const wantPublish = has('publish');
   const allowUpdate = has('update');
   const offline = has('offline');
+  const goLive = has('go-live');
+  if (goLive && wantPublish) { console.error('✗ --go-live y --publish son excluyentes (--publish crea; --go-live publica un borrador existente)'); process.exit(1); }
 
   let files = opts.files;
   if (has('all')) {
@@ -419,6 +449,7 @@ async function main() {
     existing = await api.myArticles();
     console.log(`dev.to: ${existing.length} artículos existentes en tu cuenta.\n`);
   }
+  if (goLive && !api) { console.error('✗ --go-live necesita DEVTO_API_KEY (incluso en dry-run, para encontrar el borrador)'); process.exit(1); }
   if (!apply) console.log('— DRY-RUN (agregá --apply para ejecutar) —\n');
 
   const results = [];
@@ -451,7 +482,26 @@ async function main() {
       if (has('json')) console.log(JSON.stringify(built.article, null, 2));
 
       let action;
-      if (prior && !allowUpdate) {
+      if (goLive) {
+        if (!prior) throw new Error('no hay borrador en dev.to para este artículo (primero creálo con --apply, sin --go-live)');
+        if (prior.published) {
+          action = `ya publicado (id ${prior.id}) → omitido`;
+        } else {
+          const gap = daysSinceLastPublished(existing);
+          if (gap === null) console.log('    ⚠ no pude determinar la fecha de tu último post publicado; verificá el espaciado a mano');
+          else if (!has('force') && gap < opts.minDays) {
+            throw new Error(`tu último post en dev.to fue hace ${gap} día(s); mínimo acordado: ${opts.minDays} (--min-days). Usá --force para saltearlo`);
+          }
+          if (!apply) {
+            action = `[dry-run] publicaría el borrador id ${prior.id}${gap === null ? '' : ` (último post hace ${gap} día(s))`}`;
+          } else {
+            const r = await api.update(prior.id, { published: true }); // solo el flag: no pisa tus ediciones del editor
+            prior.published = true; prior.published_at = new Date().toISOString();
+            action = `PUBLICADO id ${r.id} → ${r.url}`;
+            created++;
+          }
+        }
+      } else if (prior && !allowUpdate) {
         action = `existe (id ${prior.id}, ${prior.published ? 'publicado' : 'borrador'}) → omitido (usá --update)`;
       } else if (!apply) {
         action = prior ? `[dry-run] actualizaría id ${prior.id}` : `[dry-run] crearía ${wantPublish ? 'PUBLICADO' : 'borrador'}`;
@@ -481,7 +531,7 @@ async function main() {
 
 module.exports = {
   loadDotEnv, slugify, parseFrontmatter, computeTags, mapOutsideFences, findFirstImage, removeFirstImage,
-  buildAstroImageMap, rewriteLinks, buildArticle, DevTo,
+  buildAstroImageMap, rewriteLinks, buildArticle, DevTo, convertYoutubeEmbeds, daysSinceLastPublished,
 };
 
 if (require.main === module) main().catch((e) => { console.error(e); process.exit(1); });
